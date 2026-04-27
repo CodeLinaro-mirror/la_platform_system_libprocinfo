@@ -17,7 +17,9 @@
 #include <procinfo/process.h>
 
 #include <fcntl.h>
+#include <signal.h>
 #include <stdlib.h>
+#include <string.h>
 #include <sys/types.h>
 #include <unistd.h>
 
@@ -203,4 +205,45 @@ TEST(process_info, GetProcessInfoFromProcPidFd_set_error) {
   ASSERT_FALSE(android::procinfo::GetProcessInfoFromProcPidFd(dirfd.get(), 0, &procinfo));
   ASSERT_FALSE(android::procinfo::GetProcessInfoFromProcPidFd(dirfd.get(), 0, &procinfo, &error));
   ASSERT_EQ(error, "failed to parse /proc/0/stat");
+}
+
+TEST(process_info, GetProcessInfoFromProcPidFd_locked) {
+  // RAII class to restore the original SIGIO handler upon test exit (even on assertion failures).
+  struct SignalRestorer {
+    sighandler_t original_handler;
+    SignalRestorer() {
+      original_handler = signal(SIGIO, SIG_IGN);
+    }
+    ~SignalRestorer() {
+      signal(SIGIO, original_handler);
+    }
+  } restorer;
+
+  TemporaryDir tmp_dir;
+  std::string status_file = std::string(tmp_dir.path) + "/status";
+  ASSERT_TRUE(android::base::WriteStringToFile(
+      "Name:\tsh\nTgid:\t0\nPid:\t0\nTracerPid:\t0\nUid:\t0\nGid:\t0\n", status_file));
+
+  android::base::unique_fd lease_fd(open(status_file.c_str(), O_RDWR | O_CLOEXEC));
+  ASSERT_NE(-1, lease_fd.get());
+
+  // Set a write lease on the status file. This will cause subsequent opens
+  // with O_NONBLOCK to fail with EWOULDBLOCK.
+  if (fcntl(lease_fd.get(), F_SETLEASE, F_WRLCK) == -1) {
+    if (errno == ENOLCK || errno == EACCES || errno == EPERM) {
+      GTEST_SKIP() << "F_SETLEASE F_WRLCK not supported or allowed in this environment";
+    }
+    FAIL() << "failed to set lease: " << strerror(errno);
+  }
+
+  android::base::unique_fd dirfd(open(tmp_dir.path, O_DIRECTORY | O_RDONLY));
+  android::procinfo::ProcessInfo procinfo;
+  std::string error;
+
+  ASSERT_FALSE(android::procinfo::GetProcessInfoFromProcPidFd(dirfd.get(), 0, &procinfo));
+  ASSERT_FALSE(android::procinfo::GetProcessInfoFromProcPidFd(dirfd.get(), 0, &procinfo, &error));
+  std::string expected_error =
+      "failed to open /proc/0/status in GetProcessInfoFromProcPidFd (locked): " +
+      std::string(strerror(EWOULDBLOCK));
+  ASSERT_EQ(error, expected_error);
 }

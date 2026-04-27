@@ -29,9 +29,12 @@
 #include <utility>
 
 #include <android-base/file.h>
+#include <android-base/result.h>
 #include <android-base/stringprintf.h>
 #include <android-base/unique_fd.h>
 
+using android::base::ErrnoError;
+using android::base::Result;
 using android::base::unique_fd;
 
 namespace android {
@@ -53,6 +56,35 @@ bool SetError(std::string* error, int errno_value, const char* fmt, ...) {
 
   *error = result;
   return false;
+}
+
+static bool OpenProcFile(int dirfd, const char* name, int pid, const char* base_error_msg,
+                         unique_fd* out_fd, std::string* error) {
+  // Open the file with O_NONBLOCK to avoid blocking indefinitely if the /proc
+  // file is leased or locked.
+  unique_fd fd(openat(dirfd, name, O_RDONLY | O_CLOEXEC | O_NONBLOCK));
+  if (fd == -1) {
+    int code = errno;
+    if (code == EWOULDBLOCK) {
+      std::string locked_msg = std::string(base_error_msg) + " (locked)";
+      return SetError(error, code, locked_msg.c_str(), pid);
+    }
+    return SetError(error, code, base_error_msg, pid);
+  }
+
+  // Once opened, restore the file descriptor to blocking mode for regular reads.
+  int flags = fcntl(fd.get(), F_GETFL);
+  if (flags == -1) {
+    int code = errno;
+    return SetError(error, code, base_error_msg, pid);
+  }
+  if (fcntl(fd.get(), F_SETFL, flags & ~O_NONBLOCK) == -1) {
+    int code = errno;
+    return SetError(error, code, base_error_msg, pid);
+  }
+
+  *out_fd = std::move(fd);
+  return true;
 }
 
 bool GetProcessInfo(pid_t tid, ProcessInfo* process_info, std::string* error) {
@@ -92,15 +124,15 @@ static ProcessState parse_state(char state) {
 
 bool GetProcessInfoFromProcPidFd(int fd, int pid, ProcessInfo* process_info,
                                  std::string* error /* can be nullptr */) {
-  int status_fd = openat(fd, "status", O_RDONLY | O_CLOEXEC);
-  if (status_fd == -1) {
-    return SetError(error, errno,
-                    "failed to open /proc/%d/status in GetProcessInfoFromProcPidFd", pid);
+  unique_fd status_fd;
+  if (!OpenProcFile(fd, "status", pid,
+                    "failed to open /proc/%d/status in GetProcessInfoFromProcPidFd",
+                    &status_fd, error)) {
+    return false;
   }
 
-  std::unique_ptr<FILE, decltype(&fclose)> fp(fdopen(status_fd, "re"), fclose);
+  std::unique_ptr<FILE, decltype(&fclose)> fp(fdopen(status_fd.release(), "re"), fclose);
   if (!fp) {
-    close(status_fd);
     return SetError(error, errno, "failed to open FILE for /proc/%d/status in GetProcessInfoFromProcPidFd", pid);
   }
 
@@ -148,9 +180,9 @@ bool GetProcessInfoFromProcPidFd(int fd, int pid, ProcessInfo* process_info,
     return SetError(error, 0, "failed to parse /proc/%d/status", pid);
   }
 
-  unique_fd stat_fd(openat(fd, "stat", O_RDONLY | O_CLOEXEC));
-  if (stat_fd == -1) {
-    return SetError(error, errno, "failed to open /proc/%d/stat", pid);
+  unique_fd stat_fd;
+  if (!OpenProcFile(fd, "stat", pid, "failed to open /proc/%d/stat", &stat_fd, error)) {
+    return false;
   }
 
   std::string stat;
