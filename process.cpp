@@ -29,12 +29,10 @@
 #include <utility>
 
 #include <android-base/file.h>
-#include <android-base/result.h>
 #include <android-base/stringprintf.h>
 #include <android-base/unique_fd.h>
 
-using android::base::ErrnoError;
-using android::base::Result;
+using android::base::Fdopen;
 using android::base::unique_fd;
 
 namespace android {
@@ -131,7 +129,7 @@ bool GetProcessInfoFromProcPidFd(int fd, int pid, ProcessInfo* process_info,
     return false;
   }
 
-  std::unique_ptr<FILE, decltype(&fclose)> fp(fdopen(status_fd.release(), "re"), fclose);
+  std::unique_ptr<FILE, decltype(&fclose)> fp(Fdopen(std::move(status_fd), "re"), fclose);
   if (!fp) {
     return SetError(error, errno, "failed to open FILE for /proc/%d/status in GetProcessInfoFromProcPidFd", pid);
   }
